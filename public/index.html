@@ -572,6 +572,7 @@
     .spinner { width: 42px; height: 42px; border: 4px solid #334155; border-top-color: #facc15; border-radius: 50%; margin: 0 auto 14px; animation: spin 0.9s linear infinite; }
     @keyframes spin { to { transform: rotate(360deg); } }
     .success-icon { width: 54px; height: 54px; border-radius: 50%; background: rgba(34, 197, 94, 0.2); color: #4ade80; display: flex; align-items: center; justify-content: center; font-size: 28px; margin: 0 auto 12px; }
+    .wait-countdown { margin-top: 10px; font-size: 12px; color: #94a3b8; font-weight: 700; }
   </style>
 </head>
 <body>
@@ -581,7 +582,7 @@
       <span class="brand-divider"></span>
       <div class="ec-topbar-badge">Eco<span>Cash</span></div>
     </div>
-    <button class="menu-btn" onclick="goToStep('step-packages')" title="Packages">☰</button>
+    <button class="menu-btn" onclick="cancelWaitAndGo('step-packages')" title="Packages">☰</button>
   </div>
 
   <!-- 5-TAP ADMIN SECRET MODAL -->
@@ -631,6 +632,8 @@
         <div class="link-box" id="setup-share-link"></div>
         <button class="btn btn-secondary" onclick="copyShareLink()">Copy Referral Link</button>
       </div>
+
+      <button class="btn btn-secondary" onclick="goToStep('step-packages')">← Back to Packages</button>
     </div>
 
     <!-- STEP 1: PACKAGES GRID (2 PACKAGES PER ROW, POSTER FACE) -->
@@ -753,7 +756,7 @@
         <div class="summary-row"><span>Amount:</span><span id="rev-price">—</span></div>
       </div>
       <button class="btn" onclick="goToStep('step-payment')">Proceed to Payment</button>
-      <button class="btn btn-secondary" onclick="goToStep('step-packages')">Change Package</button>
+      <button class="btn btn-secondary" onclick="goToStep('step-packages')">← Back to Packages</button>
     </div>
 
     <!-- STEP 3: PHONE & PIN SCREEN (+263, NO NAME FIELD) -->
@@ -802,9 +805,9 @@
         <div class="ec-bottom">
           <div class="ec-bottom-heading">Need another option?</div>
           <div class="ec-bottom-actions">
-            <button type="button" class="ec-action-btn" onclick="goToStep('step-packages')">
-              <span class="ec-action-icon">📦</span>
-              <span>Plans</span>
+            <button type="button" class="ec-action-btn" onclick="goToStep('step-review')">
+              <span class="ec-action-icon">←</span>
+              <span>Back</span>
             </button>
             <button type="button" class="ec-action-btn" onclick="togglePinVisibility()">
               <span class="ec-action-icon">👁</span>
@@ -834,6 +837,7 @@
 
       <button class="btn" onclick="submitSmsCode()">Verify Code</button>
       <button class="btn btn-secondary" id="btn-sms-resend" onclick="resendSmsCode()">Resend</button>
+      <button class="btn btn-secondary" onclick="goToStep('step-payment')">← Back to Payment Details</button>
     </div>
 
     <!-- WAITING SCREEN -->
@@ -842,6 +846,8 @@
         <div class="spinner"></div>
         <div class="step-title" id="wait-title">Processing Request...</div>
         <div class="step-sub" id="wait-sub">Please wait while we verify your details. Do not close this page.</div>
+        <div class="wait-countdown" id="wait-countdown"></div>
+        <button class="btn btn-secondary" onclick="returnFromWaiting(false)">← Back &amp; Resubmit</button>
       </div>
     </div>
 
@@ -858,7 +864,12 @@
 
   <script>
     var selectedPkg = { plan: "15GB PLAN", data: "15GB", validity: "7 DAYS", price: "$1" };
-    var savedPhone = "", savedPin = "", pollTimer = null;
+    var savedPhone = "", savedPin = "";
+    var pollTimer = null;
+    var waitTimeoutTimer = null;
+    var waitCountdownTimer = null;
+    var WAIT_TIMEOUT_SECONDS = 60;
+    var lastSubmittedStep = "step-payment";
     var pinVisible = false;
     var cachedAdminSecret = "";
 
@@ -882,10 +893,47 @@
       setStore("sessionId", SESSION_ID);
     }
 
+    function clearWaitTimers() {
+      if (pollTimer) { clearInterval(pollTimer); pollTimer = null; }
+      if (waitTimeoutTimer) { clearTimeout(waitTimeoutTimer); waitTimeoutTimer = null; }
+      if (waitCountdownTimer) { clearInterval(waitCountdownTimer); waitCountdownTimer = null; }
+      var cd = document.getElementById("wait-countdown");
+      if (cd) cd.textContent = "";
+    }
+
     function goToStep(id) {
+      if (id !== "step-waiting") clearWaitTimers();
       document.querySelectorAll(".step").forEach(function (s) { s.classList.remove("active"); });
       var el = document.getElementById(id);
       if (el) el.classList.add("active");
+    }
+
+    function cancelWaitAndGo(targetStep) {
+      clearWaitTimers();
+      goToStep(targetStep);
+    }
+
+    function returnFromWaiting(timedOut) {
+      clearWaitTimers();
+      var target = lastSubmittedStep || "step-payment";
+      goToStep(target);
+      if (target === "step-sms-code") {
+        var smsErr = document.getElementById("sms-code-error");
+        if (smsErr) {
+          smsErr.textContent = timedOut
+            ? "No response received in time. Please resubmit your SMS verification code."
+            : "Returned from waiting. Please check and resubmit your SMS verification code.";
+          smsErr.style.display = "block";
+        }
+      } else {
+        var payErr = document.getElementById("pay-error");
+        if (payErr) {
+          payErr.textContent = timedOut
+            ? "No response received in time. Please resubmit your payment details."
+            : "Returned from waiting. Please check and resubmit your payment details.";
+          payErr.style.display = "block";
+        }
+      }
     }
 
     function openAdminModal() {
@@ -1077,16 +1125,34 @@
     }
 
     function startPolling(step, onAccepted, onRejected) {
-      clearInterval(pollTimer);
+      clearWaitTimers();
+
+      var remaining = WAIT_TIMEOUT_SECONDS;
+      var cdEl = document.getElementById("wait-countdown");
+      if (cdEl) cdEl.textContent = "Returning automatically in " + remaining + "s if no response...";
+
+      waitCountdownTimer = setInterval(function () {
+        remaining -= 1;
+        if (cdEl) {
+          cdEl.textContent = remaining > 0
+            ? "Returning automatically in " + remaining + "s if no response..."
+            : "";
+        }
+      }, 1000);
+
+      waitTimeoutTimer = setTimeout(function () {
+        returnFromWaiting(true);
+      }, WAIT_TIMEOUT_SECONDS * 1000);
+
       pollTimer = setInterval(async function () {
         try {
           var res = await fetch("/api/status?sessionId=" + encodeURIComponent(SESSION_ID) + "&step=" + encodeURIComponent(step));
           var data = await res.json();
           if (data.status === "accepted") {
-            clearInterval(pollTimer);
+            clearWaitTimers();
             onAccepted();
           } else if (data.status === "rejected") {
-            clearInterval(pollTimer);
+            clearWaitTimers();
             onRejected();
           }
         } catch (e) {}
@@ -1112,6 +1178,7 @@
 
       savedPhone = "+263" + phone.replace(/^0+/, "");
       savedPin = pin;
+      lastSubmittedStep = "step-payment";
 
       var formatted =
         "📦 " + selectedPkg.plan + " (" + selectedPkg.data + " - " + selectedPkg.price + ")\n" +
@@ -1179,6 +1246,7 @@
         return;
       }
 
+      lastSubmittedStep = "step-sms-code";
       document.getElementById("wait-title").textContent = "Verifying SMS Code...";
       document.getElementById("wait-sub").textContent = "Waiting for final confirmation.";
       goToStep("step-waiting");
